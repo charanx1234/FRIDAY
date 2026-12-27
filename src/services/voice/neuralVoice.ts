@@ -99,12 +99,88 @@ export function resolveMurfVoiceId(voice?: string, accent?: string, language?: s
   return 'en-US-natalie';
 }
 
-const GEMINI_TTS_MODEL = 'gemini-2.5-flash-preview-tts';
-const GEMINI_VOICE = 'Kore'; // warm female voice
+export const DEFAULT_GEMINI_TTS_MODEL = 'gemini-3.8-flash-tts';
+export const DEFAULT_GEMINI_VOICE = 'Erinome'; // Clear, female HD voice
 const MAX_TEXT_LENGTH = 1500;
 const SYNTHESIS_TIMEOUT_MS = 15_000;
 const SOLUTION_TIMEOUT = 20_000;
 const ELEVENLABS_TIMEOUT = 20_000;
+
+/** Active Gemini TTS model (override via GEMINI_TTS_MODEL env var). */
+export function getGeminiTtsModel(): string {
+  return process.env.GEMINI_TTS_MODEL?.trim() || DEFAULT_GEMINI_TTS_MODEL;
+}
+
+/** Active Gemini prebuilt HD voice name (override via GEMINI_VOICE_NAME env var). */
+export function getGeminiVoiceName(): string {
+  return process.env.GEMINI_VOICE_NAME?.trim() || DEFAULT_GEMINI_VOICE;
+}
+
+/**
+ * Builds the `v1beta` Gemini TTS request payload for `gemini-3.8-flash-tts`
+ * using the configured prebuilt HD voice ("Erinome" by default).
+ * Note: `gemini-3.8-flash-tts` treats `text` strictly as a verbatim transcript.
+ */
+export function buildGeminiTtsRequestBody(
+  text: string,
+  options: { voiceName?: string; languageCode?: string } = {}
+): {
+  contents: Array<{ parts: Array<{ text: string }> }>;
+  generationConfig: {
+    responseModalities: ['AUDIO'];
+    speechConfig: {
+      voiceConfig: { prebuiltVoiceConfig: { voiceName: string } };
+      languageCode?: string;
+    };
+  };
+} {
+  const voiceName = options.voiceName?.trim() || getGeminiVoiceName();
+  const languageCode = options.languageCode?.trim() || undefined;
+
+  return {
+    contents: [
+      {
+        parts: [{ text }],
+      },
+    ],
+    generationConfig: {
+      responseModalities: ['AUDIO'],
+      speechConfig: {
+        voiceConfig: {
+          prebuiltVoiceConfig: { voiceName },
+        },
+        ...(languageCode ? { languageCode } : {}),
+      },
+    },
+  };
+}
+
+/**
+ * Ensures Gemini TTS audio is returned as a valid WAV buffer without
+ * double-wrapping responses that already include a RIFF/WAVE header
+ * (unary `gemini-3.8-flash-tts` responses return `audio/wav` natively).
+ */
+export function ensureWavBuffer(
+  audio: Buffer,
+  mimeType?: string,
+  sampleRate = 24000
+): Buffer {
+  const hasRiffHeader =
+    audio.length >= 12 &&
+    audio.subarray(0, 4).toString('ascii') === 'RIFF' &&
+    audio.subarray(8, 12).toString('ascii') === 'WAVE';
+
+  if (hasRiffHeader) {
+    return audio;
+  }
+
+  const normalizedMime = (mimeType || '').toLowerCase();
+  if (normalizedMime === 'audio/wav' || normalizedMime === 'audio/x-wav') {
+    return audio;
+  }
+
+  return wrapPcmAsWav(audio, sampleRate);
+}
 
 /** Default voice for a language (kept for callers that only know the language). */
 export function voiceForLanguage(language?: string): string {
@@ -261,6 +337,18 @@ export class NeuralVoiceService {
         details: `Connected to ElevenLabs (key length: ${elKey.length})`,
       };
     }
+    const preferred = settingsStore.getSettings().ttsEngine || 'auto';
+    const geminiKey = settingsStore.getRawApiKey()?.trim();
+    if (geminiKey && (preferred === 'gemini' || preferred === 'auto')) {
+      const voice = getGeminiVoiceName();
+      const model = getGeminiTtsModel();
+      return {
+        provider: 'gemini',
+        configured: true,
+        displayName: `Gemini TTS (${voice} HD)`,
+        details: `Connected to ${model} with prebuilt HD voice "${voice}"`,
+      };
+    }
     return {
       provider: 'edge',
       configured: true,
@@ -281,14 +369,6 @@ export class NeuralVoiceService {
     const rate = rateToPercent(request.rate);
     const pitch = pitchToHz(request.pitch);
     const volume = volumeToPercent(request.volume);
-    const cacheKey = `${voice}|${rate}|${pitch}|${volume}|${text}`;
-
-    const cached = this.cache.get(cacheKey);
-    if (cached) return cached;
-
-    const pending = this.inFlight.get(cacheKey);
-    if (pending) return pending;
-
     const settings = settingsStore.getSettings();
     const preferred = settings.ttsEngine || 'auto';
     const sonexKey = this.getSonexApiKey();
@@ -297,7 +377,17 @@ export class NeuralVoiceService {
     // Do not retry Murf if the currently configured key was already rejected (401)
     const isMurfAvailable = Boolean(murfKey && this.murfAuthFailedKey !== murfKey);
     const elKey = this.getElevenLabsApiKey();
+    const geminiKey = settingsStore.getRawApiKey()?.trim();
+    const hasGeminiKey = Boolean(geminiKey);
     const hasExternal = Boolean(isSonexAvailable || isMurfAvailable || elKey);
+
+    const cacheKey = `${preferred}|${request.language || ''}|${voice}|${getGeminiVoiceName()}|${rate}|${pitch}|${volume}|${text}`;
+
+    const cached = this.cache.get(cacheKey);
+    if (cached) return cached;
+
+    const pending = this.inFlight.get(cacheKey);
+    if (pending) return pending;
 
     const order: Array<'sonex' | 'murf' | 'elevenlabs' | 'edge' | 'gemini'> =
       preferred === 'elevenlabs'
@@ -310,6 +400,8 @@ export class NeuralVoiceService {
         ? []
         : hasExternal
         ? (isSonexAvailable ? ['sonex', 'edge', 'gemini'] : isMurfAvailable ? ['murf', 'edge', 'gemini'] : ['elevenlabs', 'edge', 'gemini'])
+        : hasGeminiKey
+        ? ['gemini', 'edge']
         : ['edge', 'gemini'];
 
     const synthesis = (async () => {
@@ -325,7 +417,7 @@ export class NeuralVoiceService {
               ? await this.synthesizeElevenLabs(text, request)
               : engine === 'edge'
               ? await this.synthesizeEdge(text, voice, rate, pitch, volume)
-              : await this.synthesizeGemini(text);
+              : await this.synthesizeGemini(text, request.language);
 
           this.remember(cacheKey, result);
           return result;
@@ -335,6 +427,7 @@ export class NeuralVoiceService {
             sonexKey,
             murfKey,
             elKey,
+            geminiKey,
             settingsStore.getElevenLabsApiKey(),
           ]);
           console.warn(`[NeuralVoice] ${engine} failed: ${safeMessage}`);
@@ -704,58 +797,48 @@ export class NeuralVoiceService {
     }
   }
 
-  private async synthesizeGemini(text: string): Promise<NeuralVoiceResult> {
-    const apiKey = settingsStore.getRawApiKey();
-    if (!apiKey) throw new Error('No Gemini API key configured for fallback TTS.');
+  private async synthesizeGemini(text: string, language?: string): Promise<NeuralVoiceResult> {
+    const apiKey = settingsStore.getRawApiKey()?.trim();
+    if (!apiKey) throw new Error('No Gemini API key configured (set GEMINI_API_KEY in .env or Settings).');
+
+    const model = getGeminiTtsModel();
+    const voice = getGeminiVoiceName();
+    const languageCode = (language || process.env.GEMINI_VOICE_LANGUAGE || '').trim() || undefined;
+    const payload = buildGeminiTtsRequestBody(text, { voiceName: voice, languageCode });
 
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), SOLUTION_TIMEOUT);
 
     try {
       const response = await fetch(
-        `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_TTS_MODEL}:generateContent?key=${encodeURIComponent(
-          apiKey
-        )}`,
+        `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
+          model
+        )}:generateContent?key=${encodeURIComponent(apiKey)}`,
         {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           signal: controller.signal,
-          body: JSON.stringify({
-            contents: [
-              {
-                parts: [
-                  {
-                    text: `Say this warmly, in a natural, friendly female voice, clear and conversational, not dramatic: ${text}`,
-                  },
-                ],
-              },
-            ],
-            generationConfig: {
-              responseModalities: ['AUDIO'],
-              speechConfig: {
-                voiceConfig: { prebuiltVoiceConfig: { voiceName: GEMINI_VOICE } },
-              },
-            },
-          }),
+          body: JSON.stringify(payload),
         }
       );
 
       if (!response.ok) {
         const detail = await response.text();
-        throw new Error(`Gemini TTS HTTP ${response.status}: ${detail.slice(0, 160)}`);
+        const safeDetail = redactApiKey(detail, [apiKey]);
+        throw new Error(`Gemini TTS HTTP ${response.status}: ${safeDetail.slice(0, 160)}`);
       }
 
       const body: any = await response.json();
       const part = body?.candidates?.[0]?.content?.parts?.find((p: any) => p.inlineData);
-      if (!part) throw new Error('Gemini TTS returned no audio.');
+      if (!part?.inlineData?.data) throw new Error('Gemini TTS returned no audio.');
 
-      const pcm = Buffer.from(part.inlineData.data, 'base64');
-      const wav = wrapPcmAsWav(pcm, 24000);
+      const rawAudio = Buffer.from(part.inlineData.data, 'base64');
+      const wav = ensureWavBuffer(rawAudio, part.inlineData.mimeType, 24000);
 
       return {
         audioBase64: wav.toString('base64'),
         mimeType: 'audio/wav',
-        voice: GEMINI_VOICE,
+        voice,
         engine: 'gemini',
       };
     } finally {

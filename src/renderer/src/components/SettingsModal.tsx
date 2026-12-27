@@ -1537,7 +1537,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               }}
             >
               <option value="auto" style={{ background: 'var(--surface)' }}>
-                Automatic — ElevenLabs, Edge, Gemini, then system
+                Automatic — Gemini Erinome HD (or external), Edge, then system
               </option>
               <option value="elevenlabs" style={{ background: 'var(--surface)' }}>
                 ElevenLabs Flash (low-latency, expressive)
@@ -1546,7 +1546,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 Edge neural voices (free)
               </option>
               <option value="gemini" style={{ background: 'var(--surface)' }}>
-                Gemini TTS (uses your API key)
+                Gemini TTS — Erinome HD (uses your API key)
               </option>
               <option value="system" style={{ background: 'var(--surface)' }}>
                 System voice (offline)
